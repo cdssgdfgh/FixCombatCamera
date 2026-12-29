@@ -6,14 +6,12 @@ adjusts the near clipping plane and temporarily hides small obstructions
 to keep the player in view. Press F7 to pause or resume automatic operation.
 
 INSTALL
-1. Close the game. Back up your settings and move older copies of
-   FixCombatCamera or DawnwalkerCombatCamera outside ue4ss\Mods.
-2. Copy the Mods folder into The Blood of Dawnwalker\Dawnwalker\Binaries\Win64\ue4ss
+1. Copy the Mods folder into The Blood of Dawnwalker\Dawnwalker\Binaries\Win64\ue4ss
    Merge folders. Check for ue4ss\Mods\FixCombatCamera\Scripts\main.lua.
-3. The included enabled.txt activates the mod. If you manage mods via
+2. The included enabled.txt activates the mod. If you manage mods via
    ue4ss\Mods\mods.txt, remove FixCombatCamera\enabled.txt and set one
    entry to FixCombatCamera : 1 instead. Preserve other mods.
-4. Launch the game and check UE4SS.log for [FixCombatCamera] 0.6.9 NearClip.
+3. Launch the game and check UE4SS.log for [FixCombatCamera] 0.6.9 NearClip.
    Enter ground combat near a wall. Compare the view with F7.
 
 SETTINGS
