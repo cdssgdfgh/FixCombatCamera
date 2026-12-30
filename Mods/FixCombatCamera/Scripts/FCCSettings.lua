@@ -1,6 +1,7 @@
--- FixCombatCamera 0.6.9 NearClip | Edit the values, save and restart the game.
+-- FixCombatCamera 0.7.1 NearClip | Edit the values, save and restart the game.
 -- Use true or false without quotes. Keep the commas.
 return {
+    FloorCutaway = true,      -- clip floors between the camera and hero
     MaxNearCm = 245,           -- hard cap in centimetres (50-270)
     HeroMarginCm = 55,         -- distance kept in front of hero (35-100)
     StartEnabled = true,       -- false starts paused

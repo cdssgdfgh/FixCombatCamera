@@ -4,7 +4,7 @@ local config=require("FCCConfig")
 local climbers=require("DWClimbers")
 local probe=config.MaterialProbe and require("FCCProbe")
 function M.mark(active) if probe then probe.mark(active) end end
-local floorName=require("FCCCutout").floor
+local floorTest=require("FCCCutout")
 local near=require("FCCNear")
 local guard,lastHit,lastSource=0,nil,nil
 local previous
@@ -211,16 +211,12 @@ local function eligible(c,lib,view,plant,body)
     local size=(" %.0fx%.0fx%.0f"):format(2*e.X,2*e.Y,2*e.Z)
     local meshName=mesh:GetFullName()
     local info=meshName..size
-    if floorName(meshName) then return false,"floor-protected "..info end
     if not plant and not c:IsA(foliageClass) then
+        local kind=floorTest.classify(meshName,view.feet,p.Z,e.Z,view.samples[c:GetAddress()])
+        if kind=="structure" then return false,"structure" end
+        if kind then return false,"floor-protected "..kind.." "..info end
         local leaf=(meshName:match("[^./]+$") or meshName):lower()
-        -- A low vertical surface can be a basement entrance. Height relative
-        -- to the pawn says nothing about the orientation of its faces.
-        local overhead=leaf:find("roof",1,true) or leaf:find("ceiling",1,true)
-        if not body and not overhead and e.Z<math.min(e.X,e.Y)*.23 then
-            return false,"flat-slab "..info
-        end
-        if span>90 or e.Z>90 or overhead then return false,"structure" end
+        if span>90 or e.Z>90 then return false,"structure" end
         for _,name in ipairs({"wall","tower","gate","house","building","bridge","pillar","railing","door","window","archway","facade","ladder","panel"}) do
             if leaf:find(name,1,true) then return false,"structure" end
         end
@@ -329,7 +325,7 @@ local function surface(hit,start,finish,camera,axis)
     end
 end
 
-local function cast(camera,contact,lib,pawn,start,finish,channel,seen,central,primary,radius,complex,far)
+local function cast(camera,contact,lib,pawn,start,finish,channel,seen,central,primary,radius,complex,far,bodyRay)
     local ignore,visited={},{}
     local layers=radius and 6 or 3
     for layer=1,layers do
@@ -343,9 +339,19 @@ local function cast(camera,contact,lib,pawn,start,finish,channel,seen,central,pr
         if visited[id] then return end
         visited[id]=true
         if c:IsA("/Script/Engine.StaticMeshComponent") then
+            if primary and not radius and contact.samples then
+                local ok,err=pcall(floorTest.sample,contact.samples,id,hit,start,finish,contact.feet)
+                if not ok and probe and probe.marked() then probe.error(err) end
+            end
             if far then
                 local d,method=surface(hit,start,finish,camera,far.axis)
                 if d and d>(far[id] or 0) then far[id],far.method[id]=d,method end
+                if bodyRay and d and d>(contact.exit[id] or 0) then
+                    contact.exit[id],contact.method[id]=d,method
+                end
+            end
+            if bodyRay and not far then
+                contact.direct[id]=true
             end
             if start.X==camera.X and start.Y==camera.Y and start.Z==camera.Z
                 and (not radius or radius<=6) then
@@ -434,6 +440,8 @@ function M.scan(pc,pawn,lib,nativeLocked)
     if not valid(manager) then return false,"no camera manager" end
     local a,b=manager:GetCameraLocation(),pawn:K2_GetActorLocation()
     local seen,central,contact={},{},{}
+    contact.samples,contact.feet={},floorTest.feet(pawn,b.Z)
+    contact.direct,contact.exit,contact.method={},{},{}
     local successful,lastError=0,nil
     local function trace(...)
         local ok,err=pcall(cast,a,contact,...)
@@ -464,8 +472,8 @@ function M.scan(pc,pawn,lib,nativeLocked)
         local target={X=b.X,Y=b.Y,Z=b.Z+z}
         target=shorten(a,target,0)
         local channel=z==35 and 0 or 1
-        trace(lib,pawn,target,a,channel,seen,central,true,nil,false,far)
-        trace(lib,pawn,a,target,channel,seen,central,true)
+        trace(lib,pawn,target,a,channel,seen,central,true,nil,false,far,true)
+        trace(lib,pawn,a,target,channel,seen,central,true,nil,false,nil,true)
     end
     -- Cover the focus point and both sides of the over-the-shoulder view.
     -- Stop at the player's depth, even when the target is much farther away.
@@ -497,9 +505,9 @@ function M.scan(pc,pawn,lib,nativeLocked)
         for _,side in ipairs({0,-65,65}) do
             local target=shorten(a,{X=b.X-fy*side,Y=b.Y+fx*side,Z=b.Z+35},0)
             for channel=0,1 do
-                local ok,err=pcall(cast,a,contact,lib,pawn,a,target,channel,extra,center,side==0,nil,true)
+                local ok,err=pcall(cast,a,contact,lib,pawn,a,target,channel,extra,center,side==0,nil,true,nil,side==0)
                 if not ok and probe then probe.error(err) end
-                if side==0 then trace(lib,pawn,target,a,channel,seen,central,true,nil,true,far) end
+                if side==0 then trace(lib,pawn,target,a,channel,seen,central,true,nil,true,far,true) end
             end
         end
         for id,c in pairs(extra) do
@@ -507,7 +515,7 @@ function M.scan(pc,pawn,lib,nativeLocked)
             if center[id] then central[id]=true end
         end
     end
-    local view={a=a,body={X=b.X,Y=b.Y,Z=b.Z+35},waist=b.Z,reach=math.max(200,depth),fx=fx,fy=fy,limit=limit,
+    local view={a=a,body={X=b.X,Y=b.Y,Z=b.Z+35},waist=b.Z,feet=contact.feet,samples=contact.samples,reach=math.max(200,depth),fx=fx,fy=fy,limit=limit,
         focus={X=a.X+fx*depth,Y=a.Y+fy*depth,Z=focusZ}}
     -- Predict after the normal owner search so speculative hits cannot
     -- pull already visible neighbours into the real view.
@@ -578,11 +586,29 @@ function M.scan(pc,pawn,lib,nativeLocked)
             if rec.misses>=5 or seen[id] then restore(id) end
         end
     end
+    -- Only body rays may select a floor. A lateral or predicted hit, or
+    -- a sphere brushing the floor, is insufficient to cut a whole viewport.
+    local function floorDepth(id,c)
+        if not config.FloorCutaway then return end
+        if contact.exit[id] then return contact.exit[id],contact.method[id] end
+        if not contact.direct[id] and contact[id]~="camera-sphere" then return end
+        local center,extent={},{}
+        lib:GetComponentBounds(c,center,extent,{})
+        if not contact.direct[id] and (math.abs(a.X-center.X)>extent.X
+            or math.abs(a.Y-center.Y)>extent.Y or math.abs(a.Z-center.Z)>extent.Z) then return end
+        local best=0
+        for _,z in ipairs({35,5}) do
+            local target={X=b.X,Y=b.Y,Z=b.Z+z}
+            local crossed,exit=intersects(a,target,center,extent,0)
+            if crossed then best=math.max(best,exit*(heroDepth+z*axis.Z)) end
+        end
+        if best>0 then return best,"bounds" end
+    end
     local function consider(id,c,body)
         if not hidden[id] and not pending[id] and (not excluded[id] or excluded[id]~=c:GetFullName()) then
             if not early[id] and not inRange(c) then reasons[id]="outside-depth" return end
             local ok,info,prop=eligible(c,lib,view,facade[id],body)
-            if not body and (central[id] or contact[id]) then
+            if not body and (central[id] or (contact[id] and contact[id]~="predicted")) then
                 if info=="structure" then
                     blocked=true
                     local d,method=far[id],far.method[id]
@@ -595,8 +621,15 @@ function M.scan(pc,pawn,lib,nativeLocked)
                         method=crossed and "bounds" or "limit"
                     end
                     if d>(hitDepth or 0) then hitDepth,source=d,method end
-                elseif info:find("^floor%-protected") or info:find("^flat%-slab") then
-                    ground=true
+                elseif info:find("^floor%-protected") then
+                    local d,method=floorDepth(id,c)
+                    if d then
+                        blocked=true
+                        info="floor-clip "..method.." "..info
+                        if d>(hitDepth or 0) then hitDepth,source=d,"floor-"..method end
+                    else
+                        ground=true
+                    end
                 end
             end
             if not ok then reasons[id]=info end
@@ -644,6 +677,8 @@ function M.scan(pc,pawn,lib,nativeLocked)
     for id,item in pairs(links) do isolate(link,id,item) end
     if blocked then
         guard,lastHit,lastSource=3,hitDepth,source
+    elseif ground then
+        guard,lastHit,lastSource=0,nil,nil
     else
         guard=math.max(0,guard-1)
     end
@@ -652,10 +687,11 @@ function M.scan(pc,pawn,lib,nativeLocked)
     if nativeLocked then
         near.reset()
         native,status=true,"native-locked"
-    elseif guard>0 and not ground then
+    elseif guard>0 then
         local accepted,why=near.update(pc,manager,a,axis,heroDepth,lastHit,probe and probe.marked(),lastSource)
         native=not accepted
         status=why
+        if ground then status=status.." alongside-ground" end
     else
         near.reset()
         native=near.pending==true

@@ -1,4 +1,4 @@
--- FixCombatCamera 0.6.9 NearClip, UE4SS 4.0.0
+-- FixCombatCamera 0.7.1 NearClip, UE4SS 4.0.0
 local config = require("FCCConfig")
 local helpers = require("UEHelpers")
 local baseName = "BP_CameraMode_Base_LongRange_C"
@@ -17,6 +17,47 @@ end
 
 local function valid(obj)
     return obj and obj:IsValid()
+end
+
+-- A transient UMG overlay, independent of the game's quest notifications.
+-- The existing 50 ms monitor also runs while the mod is paused.
+local popup, ticksLeft
+local function clearPopup()
+    if not popup then return end
+    local widget=popup
+    local ok,err=pcall(function()
+        if valid(widget) then widget:RemoveFromParent() end
+    end)
+    popup,ticksLeft=nil,nil
+    if not ok then notice("HUD cleanup failed: "..tostring(err)) end
+end
+local function showToggleStatus()
+    clearPopup()
+    local ok,err=pcall(function()
+        local pc=helpers.GetPlayerController()
+        if not valid(pc) or not pc:IsLocalPlayerController() then return end
+        local viewport=FindFirstOf("GameViewportSubsystem")
+        local class=StaticFindObject("/Script/UMG.TextBlock")
+        assert(valid(viewport) and valid(class),"UMG unavailable")
+        local widget=StaticConstructObject(class,pc)
+        assert(valid(widget),"TextBlock unavailable")
+        widget:SetText(FText(enabled and "FixCombatCamera Enabled" or "FixCombatCamera Disabled"))
+        widget:SetShadowColorAndOpacity({R=0,G=0,B=0,A=1})
+        widget:SetShadowOffset({X=2,Y=2})
+        widget:SetVisibility(3) -- HitTestInvisible
+        local slot={
+            Anchors={Minimum={X=.5,Y=.16},Maximum={X=.5,Y=.16}},
+            Alignment={X=.5,Y=0},
+            Offsets={Left=0,Top=0,Right=0,Bottom=0},
+            ZOrder=100,bAutoRemoveOnWorldRemoved=true
+        }
+        popup,ticksLeft=widget,40
+        assert(viewport:AddWidget(widget,slot),"viewport rejected TextBlock")
+    end)
+    if not ok then
+        clearPopup()
+        notice("HUD notification failed: "..tostring(err))
+    end
 end
 
 local function className(obj)
@@ -106,6 +147,10 @@ local function scan(pc,pawn)
 end
 
 local function monitor()
+    if popup then
+        ticksLeft=ticksLeft-1
+        if ticksLeft<=0 then clearPopup() end
+    end
     if near.pending and not near.reset() then
         if active then leave("near reset") end
         return
@@ -176,6 +221,7 @@ local function toggle()
                 notice("Automatic mode enabled")
                 monitor()
             end
+            showToggleStatus()
         end)
     end)
 end
@@ -202,13 +248,15 @@ local watcher = assert(LoopInGameThreadWithDelay(50, function()
 end))
 ModRef.OnUnload = function()
     enabled = false
+    clearPopup()
     pcall(CancelDelayedAction, watcher)
     local ok, why = pcall(leave, "unload")
     near.reset()
     reveal.retry(true)
     if not ok then notice("UNLOAD ERROR " .. tostring(why)) end
 end
-notice("0.6.9 NearClip | " .. (enabled and "AUTO" or "PAUSED") .. " | key=" .. config.ToggleKey
+notice("0.7.1 NearClip | " .. (enabled and "AUTO" or "PAUSED") .. " | key=" .. config.ToggleKey
+    .. " | FloorCutaway=" .. tostring(config.FloorCutaway)
     .. " | DynamicNear=true" .. " | ComplexFallback=" .. tostring(config.ComplexFallback))
 
 

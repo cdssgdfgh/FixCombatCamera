@@ -1,5 +1,6 @@
 -- Validate a separate settings file so an editing error does not stop the mod.
 local defaults = {
+    FloorCutaway=true,
     MaxNearCm=245, HeroMarginCm=55, LookAheadScans=2, StartEnabled=true, ToggleKey="F7", VignetteIntensity=0.68,
     ScanFoliage=true, ScanClimbers=true, DebugLogging=false, MaterialProbe=true, ComplexFallback=false
 }
