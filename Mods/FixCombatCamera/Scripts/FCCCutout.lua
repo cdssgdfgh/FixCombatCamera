@@ -36,13 +36,23 @@ function M.sample(samples,id,hit,a,b,feet)
     if math.abs(nz)<.5 and z>feet+55 then evidence.face=true end
 end
 
-function M.classify(name,feet,centerZ,halfZ,evidence)
+-- Key only immutable asset traits by name, never cache a surface decision.
+local traits,count={},0
+local function trait(name)
+    if traits[name] then return traits[name] end
+    if count>=512 then traits,count={},0 end
     local leaf=(name:match("[^./]+$") or name):lower():gsub("underground",""):gsub("background","")
+    local value=has(architecture,leaf) and "architecture" or has(ground,leaf) and "ground" or "other"
+    traits[name],count=value,count+1
+    return value
+end
+function M.classify(name,feet,centerZ,halfZ,evidence)
     if evidence and evidence.support then return "support" end
     if centerZ+halfZ<=feet+25 then return "below-feet" end
-    if has(architecture,leaf) then return "structure" end
+    local kind=trait(name)
+    if kind=="architecture" then return "structure" end
     if evidence and evidence.overhead then return "structure" end
-    if has(ground,leaf) then
+    if kind=="ground" then
         if centerZ-halfZ>feet+115 or (evidence and evidence.face and centerZ-halfZ>feet+40) then return "structure" end
         return "ground-name"
     end

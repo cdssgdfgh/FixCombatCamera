@@ -1,4 +1,4 @@
--- FixCombatCamera 0.7.1 NearClip, UE4SS 4.0.0
+-- FixCombatCamera 0.7.3 Beta, UE4SS 4.0.0
 local config = require("FCCConfig")
 local helpers = require("UEHelpers")
 local baseName = "BP_CameraMode_Base_LongRange_C"
@@ -11,12 +11,50 @@ local scanFailures, modeFailures = 0, 0
 local function notice(s)
     print("[FixCombatCamera] " .. s .. "\n")
 end
-local function log(s)
-    if config.DebugLogging then notice(s) end
-end
 
 local function valid(obj)
     return obj and obj:IsValid()
+end
+
+-- A local player can survive map travel. Resolve its current controller
+-- every tick and never trust a reference belonging to a previous world.
+local player,worldId,backoff=nil,nil,0
+local knownBase,knownCombat
+local function resetPlayer()
+    knownBase,knownCombat=nil,nil
+    player,worldId,backoff=nil,nil,0
+end
+local function localController()
+    local v=helpers.GetGameViewportClient()
+    if not valid(v) then resetPlayer() return end
+    local w=v.World
+    if not valid(w) then resetPlayer() return end
+    local id=w:GetAddress()
+    if id~=worldId then resetPlayer() worldId=id end
+    if valid(player) then
+        local pc=player.PlayerController
+        if valid(pc) then
+            local world=pc:GetWorld()
+            if valid(world) and world:GetAddress()==id then
+                return pc
+            end
+        end
+        player=nil
+    end
+    local pc=helpers.GetGameplayStatics():GetPlayerController(w,0)
+    if valid(pc) and pc:IsLocalPlayerController() then
+        player=pc.Player
+        return pc
+    end
+end
+local function controller()
+    if backoff>0 then backoff=backoff-1 return end
+    local ok,pc=pcall(localController)
+    if ok then return pc end
+    resetPlayer()
+    local fallback=helpers.GetPlayerController()
+    if not valid(fallback) then backoff=5 end
+    return fallback
 end
 
 -- A transient UMG overlay, independent of the game's quest notifications.
@@ -34,7 +72,7 @@ end
 local function showToggleStatus()
     clearPopup()
     local ok,err=pcall(function()
-        local pc=helpers.GetPlayerController()
+        local pc=controller()
         if not valid(pc) or not pc:IsLocalPlayerController() then return end
         local viewport=FindFirstOf("GameViewportSubsystem")
         local class=StaticFindObject("/Script/UMG.TextBlock")
@@ -64,14 +102,9 @@ local function className(obj)
     return obj:GetClass():GetFName():ToString()
 end
 
-local lastReason, groundState, lastUpright
-local function waiting(reason)
-    if reason ~= lastReason then log("WAIT " .. reason) end
-    lastReason = reason
-end
 -- Only the two-entry stack recorded in the ground combat test is supported.
 local function candidate()
-    local pc = helpers.GetPlayerController()
+    local pc = controller()
     local pawn = valid(pc) and pc.Pawn
     if not valid(pawn) or not pawn:IsA("/Script/Dawnwalker.DawnwalkerPlayerCharacter") then
         return nil, "no player"
@@ -86,9 +119,16 @@ local function candidate()
     if #stack ~= 2 then return nil, "different camera stack size=" .. #stack end
     local base, mode = stack[1].CameraMode, stack[2].CameraMode
     if not valid(base) or not valid(mode) then return nil, "invalid camera mode" end
-    if className(base) ~= baseName
-        or className(mode) ~= combatName or not mode:IsA("/Script/DogwoodCombat.CombatCameraMode")
-        then return nil, "different camera mode " .. className(base) .. "/" .. className(mode) end
+    -- Cache only the verified UClass identities during continuous combat.
+    -- Stack entries and live movement/gravity/state checks still run every tick.
+    local baseId,combatId=base:GetClass():GetAddress(),mode:GetClass():GetAddress()
+    if not active or baseId~=knownBase or combatId~=knownCombat then
+        local bn,cn=className(base),className(mode)
+        if bn~=baseName or cn~=combatName or not mode:IsA("/Script/DogwoodCombat.CombatCameraMode") then
+            return nil,"different camera mode "..bn.."/"..cn
+        end
+        knownBase,knownCombat=baseId,combatId
+    end
     local bs, ms = base:GetState(), mode:GetState()
     if bs ~= 1 or ms ~= 1 then return nil, "blending base=" .. tostring(bs) .. " mode=" .. tostring(ms) end
     -- Surface type can retain the previous wall/ceiling long after detaching.
@@ -101,13 +141,7 @@ local function candidate()
     local up=pawn:GetActorUpVector()
     local down=movement:GetGravityDirection()
     local upright=up.Z>=.95 and down.Z<=-.95
-    local state="status="..status.." surface="..surface
-    if state~=groundState or upright~=lastUpright then
-        log(("ground check %s upZ=%.3f gravityZ=%.3f accepted=%s"):format(
-            state,up.Z,down.Z,tostring(upright)))
-    end
-    groundState,lastUpright=state,upright
-    if not upright then return nil,"nonvertical "..state end
+        if not upright then return nil,"nonvertical" end
     return mode, pc, pawn
 end
 
@@ -128,7 +162,6 @@ local function leave(reason)
     local ok, why = pcall(reveal.close)
     if active then
         restore()
-        log("OFF " .. reason)
     end
     if not ok then error(why) end
 end
@@ -138,6 +171,7 @@ local function guarded(fn)
     -- If ground combat cannot be verified, release control and recheck next tick.
     modeFailures=modeFailures+1
     if modeFailures==1 then notice("mode check failed: " .. tostring(err)) end
+    resetPlayer()
     local restored, why = pcall(leave, "fallback")
     if not restored then notice("RESTORE ERROR " .. tostring(why)) end
 end
@@ -165,22 +199,18 @@ local function monitor()
     if not mode then
         if active then
             leave(pc)
-            lastReason=pc
-        else
-            waiting(pc)
         end
         return
     end
-    if active and active.address ~= mode:GetAddress() then leave("new instance") end
+    if active and (active.address ~= mode:GetAddress() or active.pcId~=pc:GetAddress()
+        or active.pawnId~=pawn:GetAddress() or active.world~=worldId) then leave("new instance") end
     if not active then
         local original = mode.bDisablePenetrationPrevention
         if original ~= false then
-            waiting("initial disablePrevention=" .. tostring(original))
             return
         end
-        active = {mode=mode, address=mode:GetAddress(), original=original, pc=pc, pawn=pawn}
-        lastReason=nil
-        log("ON automatic ground combat " .. groundState)
+        active = {mode=mode, address=mode:GetAddress(), original=original, pc=pc, pawn=pawn,
+            pcId=pc:GetAddress(),pawnId=pawn:GetAddress(),world=worldId}
     end
     local called,ok,reason=pcall(scan,pc,pawn)
     if not called or not ok then near.reset() end
@@ -196,7 +226,6 @@ local function monitor()
         assert(mode.bDisablePenetrationPrevention==bypass,"camera flag readback failed")
     end
     if called and ok then
-        if scanFailures>0 then log("scan recovered") end
         scanFailures=0
     else
         scanFailures=scanFailures+1
@@ -214,15 +243,13 @@ local function toggle()
             if active or enabled then
                 enabled = false
                 leave("manual")
-                notice("Paused")
             else
                 enabled = true
-                lastReason=nil
-                notice("Automatic mode enabled")
                 monitor()
             end
             showToggleStatus()
         end)
+        if not enabled then resetPlayer() end
     end)
 end
 if config.ToggleKey ~= "None" then
@@ -235,18 +262,11 @@ if config.ToggleKey ~= "None" then
     end
 end
 
-if config.MaterialProbe and config.ToggleKey~="F10" and Key.F10 then
-    local ok=pcall(function()
-        RegisterKeyBind(Key.F10,function()
-            ExecuteInGameThread(function() reveal.mark(active~=nil) end)
-        end)
-    end)
-    if not ok then notice("F10 unavailable; automatic material sampling remains active") end
-end
 local watcher = assert(LoopInGameThreadWithDelay(50, function()
     guarded(monitor)
 end))
 ModRef.OnUnload = function()
+    resetPlayer()
     enabled = false
     clearPopup()
     pcall(CancelDelayedAction, watcher)
@@ -255,8 +275,5 @@ ModRef.OnUnload = function()
     reveal.retry(true)
     if not ok then notice("UNLOAD ERROR " .. tostring(why)) end
 end
-notice("0.7.1 NearClip | " .. (enabled and "AUTO" or "PAUSED") .. " | key=" .. config.ToggleKey
-    .. " | FloorCutaway=" .. tostring(config.FloorCutaway)
-    .. " | DynamicNear=true" .. " | ComplexFallback=" .. tostring(config.ComplexFallback))
 
 

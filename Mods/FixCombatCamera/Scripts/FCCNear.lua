@@ -1,9 +1,9 @@
 -- Only use the global plane when the local perspective camera inherits it.
 -- Do not modify the projection cache, Nanite flags or materials.
-local M={}
+local M={shoulders=true,reverse=false}
 local helpers=require("UEHelpers")
 local cfg=require("FCCConfig")
-local saved,applied,owner,reported
+local saved,applied,owner
 local restoredBase
 local function log(s) print("[FCCNear] "..s.."\n") end
 local function valid(o) return o and o:IsValid() end
@@ -26,7 +26,6 @@ function M.reset()
         return false
     end
     if applied then
-        if restore~=saved and restoredBase~=restore then log(("restore requested=%.2f configured=%.2f (console minimum)"):format(restore,saved)) end
         restoredBase=restore
     end
     saved,applied,owner,M.pending=nil,nil,nil,nil
@@ -48,8 +47,8 @@ local function apply(pc,cam,a,axis,target)
         M.reset()
         return false,"camera-override="..tostring(pov.PerspectiveNearClipPlane)
     end
-    local current=measure(pc,a,axis)
     if not saved then
+        local current=measure(pc,a,axis)
         local engine=helpers.GetEngine()
         assert(valid(engine),"no engine")
         local base=engine.NearClipPlane
@@ -72,10 +71,10 @@ local function apply(pc,cam,a,axis,target)
     if math.abs(actual-applied)>.25 then
         error(("projection rejected requested=%.1f measured=%.1f"):format(applied,actual))
     end
-    return true,("requested=%.1f measured=%.1f base=%.1f"):format(applied,actual,saved)
+    return true
 end
-function M.update(pc,cam,a,axis,heroDepth,hitDepth,marked,source)
-    local limit=math.min(cfg.MaxNearCm,heroDepth-cfg.HeroMarginCm)
+function M.update(pc,cam,a,axis,heroDepth,hitDepth,margin)
+    local limit=math.min(cfg.MaxNearCm,heroDepth-(margin or cfg.HeroMarginCm))
     if M.pending then M.reset() return false,"unavailable" end
     -- Release a previously compressed camera at the original plane first.
     -- Once it extends, the next scan can clip the obstruction safely.
@@ -86,10 +85,6 @@ function M.update(pc,cam,a,axis,heroDepth,hitDepth,marked,source)
         log("native fallback: "..tostring(accepted))
         M.reset()
         return false,"failed"
-    end
-    if marked or reported~=accepted then
-        log(("hero=%.1f hit=%.1f source=%s %s"):format(heroDepth,hitDepth or -1,source or "limit",detail))
-        reported=accepted
     end
     return accepted,detail
 end
