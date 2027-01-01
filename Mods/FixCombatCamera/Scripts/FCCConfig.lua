@@ -1,8 +1,10 @@
 -- Validate a separate settings file so an editing error does not stop the mod.
 local defaults = {
+    PerformanceLogging=true,
     FloorCutaway=true,
-    MaxNearCm=245, HeroMarginCm=55, LookAheadScans=2, StartEnabled=true, ToggleKey="F7", VignetteIntensity=0.68,
-    ScanFoliage=false, ScanClimbers=false, ComplexFallback=true
+    CloseMarginCm=40,
+    MaxNearCm=400, HeroMarginCm=55, LookAheadScans=2, StartEnabled=true, ToggleKey="F7", VignetteIntensity=0.68,
+    ScanFoliage=false, ScanClimbers=false, DebugLogging=false, MaterialProbe=true, ComplexFallback=true
 }
 local function warn(message)
     print("[FixCombatCamera] " .. message .. "\n")
@@ -19,7 +21,9 @@ for key, default in pairs(defaults) do
     if key == "VignetteIntensity" then
         valid = valid and v >= 0 and v <= 1
     elseif key=="MaxNearCm" then
-        valid=valid and v>=50 and v<=270
+        valid=valid and v>=50 and v<=400
+    elseif key=="CloseMarginCm" then
+        valid=valid and v>=40 and v<=55
     elseif key=="HeroMarginCm" then
         valid=valid and v>=35 and v<=100
     elseif key == "LookAheadScans" then

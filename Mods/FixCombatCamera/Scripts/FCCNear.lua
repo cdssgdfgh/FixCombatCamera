@@ -1,13 +1,15 @@
 -- Only use the global plane when the local perspective camera inherits it.
 -- Do not modify the projection cache, Nanite flags or materials.
-local M={shoulders=true,reverse=false}
+local M={shoulders=true,reverse=false,geometry=true}
 local helpers=require("UEHelpers")
+local perf=require("FCCPerf")
 local cfg=require("FCCConfig")
-local saved,applied,owner
+local saved,applied,owner,reported
 local restoredBase
 local function log(s) print("[FCCNear] "..s.."\n") end
 local function valid(o) return o and o:IsValid() end
 local function command(pc,n)
+    perf.command=true perf.count("command")
     local lib=helpers.GetKismetSystemLibrary()
     if not valid(pc) then pc=helpers.GetPlayerController() end
     assert(valid(pc),"awaiting local controller")
@@ -26,6 +28,7 @@ function M.reset()
         return false
     end
     if applied then
+        if restore~=saved and restoredBase~=restore then log(("restore requested=%.2f configured=%.2f (console minimum)"):format(restore,saved)) end
         restoredBase=restore
     end
     saved,applied,owner,M.pending=nil,nil,nil,nil
@@ -34,6 +37,7 @@ end
 -- UE deprojects the near-plane point. Project that point on the view axis
 -- so the measurement also works off-centre and with letterboxing.
 local function measure(pc,a,axis)
+    perf.count("projection")
     local p,dir={},{}
     assert(pc:DeprojectScreenPositionToWorld(1,1,p,dir),"deprojection unavailable")
     local d=(p.X-a.X)*axis.X+(p.Y-a.Y)*axis.Y+(p.Z-a.Z)*axis.Z
@@ -71,14 +75,20 @@ local function apply(pc,cam,a,axis,target)
     if math.abs(actual-applied)>.25 then
         error(("projection rejected requested=%.1f measured=%.1f"):format(applied,actual))
     end
-    return true
+    return true,("requested=%.1f measured=%.1f base=%.1f"):format(applied,actual,saved)
 end
-function M.update(pc,cam,a,axis,heroDepth,hitDepth,margin)
-    local limit=math.min(cfg.MaxNearCm,heroDepth-(margin or cfg.HeroMarginCm))
+function M.limit(heroDepth,margin,source)
+    local floorOnly=source and source:find("^floor")
+    local maxDepth=math.min(cfg.MaxNearCm,floorOnly and 245 or math.huge)
+    local safe=math.max(0,heroDepth-(margin or cfg.HeroMarginCm))
+    if safe<=maxDepth then return safe,"hero-margin" end
+    return maxDepth,maxDepth<cfg.MaxNearCm and "floor-limit" or "max-near"
+end
+function M.update(pc,cam,a,axis,heroDepth,hitDepth,marked,source,margin)
+    local limit=M.limit(heroDepth,margin,source)
     if M.pending then M.reset() return false,"unavailable" end
     -- Release a previously compressed camera at the original plane first.
     -- Once it extends, the next scan can clip the obstruction safely.
-    limit=math.max(0,limit)
     local target=math.min(limit,hitDepth and hitDepth+10 or limit)
     local ok,accepted,detail=pcall(apply,pc,cam,a,axis,target)
     if not ok then
@@ -86,6 +96,10 @@ function M.update(pc,cam,a,axis,heroDepth,hitDepth,margin)
         M.reset()
         return false,"failed"
     end
-    return accepted,detail
+    if marked or reported~=accepted then
+        log(("hero=%.1f hit=%.1f source=%s %s"):format(heroDepth,hitDepth or -1,source or "limit",detail))
+        reported=accepted
+    end
+    return accepted,detail,applied
 end
 return M

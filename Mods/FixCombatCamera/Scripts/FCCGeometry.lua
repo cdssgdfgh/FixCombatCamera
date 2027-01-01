@@ -1,7 +1,9 @@
 -- Local mesh box transformed into world space. Only numeric snapshots survive a scan.
+local perf=require("FCCPerf")
 local G={}
 local cache,tick,budget={},0,0
-function G.reset() cache,tick={},0 end
+local reported={}
+function G.reset() cache,tick,reported={},0,{} end
 function G.begin()
     tick=tick+1
     budget=2
@@ -69,19 +71,34 @@ local function build(c,item)
     return box,kind
 end
 
-local function lookup(c,id,item)
+local function lookup(c,id,item,marked)
     local key=item or -1
     local items=cache[id]
     local prev=items and items[key]
     if prev and prev.untilTick>=tick and
         (prev.at==tick or prev.mesh==c.StaticMesh:GetAddress()) then
+        perf.count("geoHit")
         return prev.box,prev.kind
     end
-    if budget<=0 then return nil,"budget" end
+    if budget<=0 then perf.count("geoBudget") return nil,"budget" end
     budget=budget-1
+    perf.count("geoRead")
     local ok,box,kind=pcall(build,c,item)
     if not ok then
+        perf.count("geoError")
+        if marked and not reported.error then
+            reported.error=true
+            print("[FCCGeometry] "..tostring(box):sub(1,150).."\n")
+        end
         box,kind=nil,"transform"
+    end
+    if not box then perf.count("geoMissing")
+    elseif kind=="instance-obb" then perf.count("geoInstance")
+    elseif kind=="single-obb" then perf.count("geoFallback") end
+    if marked and not reported[kind] then
+        reported[kind]=true
+        print(("[FCCGeometry] mode=%s item=%s mobility=%s mesh=%s\n")
+            :format(kind,tostring(item),tostring(c.Mobility),c.StaticMesh:GetFullName()))
     end
     local ttl=c.Mobility==0 and 9 or 0
     if not items then items={} cache[id]=items end
@@ -89,8 +106,8 @@ local function lookup(c,id,item)
     return box,kind
 end
 
-local function calculate(c,id,item,a,b,axis,heroDepth)
-    local box,kind=lookup(c,id,item)
+local function calculate(c,id,item,a,b,axis,heroDepth,marked)
+    local box,kind=lookup(c,id,item,marked)
     if not box then return nil,kind end
     local x,y,z=a.X-box.x,a.Y-box.y,a.Z-box.z
     local dx,dy,dz=b.X-a.X,b.Y-a.Y,b.Z-a.Z
@@ -117,8 +134,11 @@ local function calculate(c,id,item,a,b,axis,heroDepth)
     return d,last==1 and kind.."-inside" or kind
 end
 function G.depth(...)
+    perf.stage("geometry")
     local ok,d,kind=pcall(calculate,...)
-    if not ok then return nil,"geo-error" end
+    perf.stage("objects")
+    if not ok then perf.count("geoError") return nil,"geo-error" end
+    if not d then perf.count("geoMiss") end
     return d,kind
 end
 return G

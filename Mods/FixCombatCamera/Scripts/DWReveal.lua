@@ -1,13 +1,23 @@
 -- Native view only. Keep original collision, lights or HUD layers.
 local M = {}
 local config=require("FCCConfig")
+local perf=require("FCCPerf")
 local climbers=require("DWClimbers")
+local probe=config.MaterialProbe and require("FCCProbe")
+local geometry=require("FCCGeometry")
+local focusRepeat
+local staticParts,emptyLayers={},{}
+function M.mark(active)
+    focusRepeat=nil
+    staticParts,emptyLayers={},{}
+    geometry.reset()
+    if probe then probe.mark(active) end
+end
 local floorTest=require("FCCCutout")
 local near=require("FCCNear")
-local geometry=require("FCCGeometry")
-local wallDepth,wallSource
 local guard,lastHit,lastSource=0,nil,nil
-local singleMesh,epoch={},0
+local wallDepth,wallSource
+local knownParts,epoch={},0
 local previous
 local still=0
 -- Bounds are valid for one scan only. Cache numeric snapshots, not components.
@@ -15,8 +25,9 @@ local bounds,ownerFlags={},{}
 local function getBounds(lib,c)
     local id=c:GetAddress()
     local item=bounds[id]
-    if item then return item.p,item.e end
+    if item then perf.count("boundsHit") return item.p,item.e end
     local p,e={},{}
+    perf.count("bounds")
     lib:GetComponentBounds(c,p,e,{})
     bounds[id]={p=p,e=e}
     return p,e
@@ -24,6 +35,7 @@ end
 local hidden = {}
 local black = {R=0,G=0,B=0,A=0}
 local function warn(s) print("[DWReveal] " .. s .. "\n") end
+local function log(s) if config.DebugLogging then warn(s) end end
 local function valid(o) return o and o:IsValid() end
 local volume, weight, noVignette = nil, 0, false
 
@@ -55,6 +67,7 @@ local function vignette(pc,manager,visible)
         assert(volume.Settings.bOverride_VignetteIntensity and
             math.abs(volume.Settings.VignetteIntensity-config.VignetteIntensity)<.001,"vignette readback")
         weight=0
+        log("native vignette ready")
     end
     local nextWeight=visible and math.min(1,weight+.25) or math.max(0,weight-.25)
     if nextWeight~=weight then
@@ -69,6 +82,7 @@ local function restoreFlag(id,rec)
     local c = rec.component
     if valid(c) and c:GetAddress()==id and c:GetFullName()==rec.name then
         if c.bVisibleInSceneCaptureOnly==true then
+    perf.count("restore")
             c:SetVisibleInSceneCaptureOnly(false)
             assert(c.bVisibleInSceneCaptureOnly==false,"restore failed: "..rec.name)
         end
@@ -82,6 +96,7 @@ local function restore(id)
     local ok,err=pcall(restoreFlag,id,rec)
     if ok then
         pending[id]=nil
+        log("restored "..rec.name)
         return
     end
     excluded[id]=rec.name
@@ -110,12 +125,15 @@ local function grass(c)
 end
 
 local function hide(c)
+    perf.count("hide")
     c:SetVisibleInSceneCaptureOnly(true)
     assert(c.bVisibleInSceneCaptureOnly==true,"hide readback failed")
 end
 
 function M.close()
-    if epoch>0 then singleMesh,epoch={},0 end
+    focusRepeat=nil
+    staticParts,emptyLayers={},{}
+    if epoch>0 then knownParts,epoch={},0 end
     still,bounds,ownerFlags=0,{},{}
     guard,lastHit,lastSource=0,nil,nil
     geometry.reset()
@@ -144,16 +162,17 @@ local function environment(owner)
     if not valid(owner) then return false end
     local key=owner:GetAddress()
     local flag=ownerFlags[key]
-    if flag~=nil then return flag end
+    if flag~=nil then perf.count("ownerHit") return flag end
     flag=checkOwner(owner)
     ownerFlags[key]=flag
     return flag
 end
 
 -- Clip a finite sight segment to world-space component bounds.
+local axes={"X","Y","Z"}
 local function intersects(a,b,p,e,pad)
     local near,far=0,.98
-    for _,axis in ipairs({"X","Y","Z"}) do
+    for _,axis in ipairs(axes) do
         local d=b[axis]-a[axis]
         local delta=p[axis]-a[axis]
         local radius=e[axis]+pad
@@ -197,12 +216,16 @@ local function vegetation(pc,lib,view,seen)
         local list=FindAllOf("FoliageInstancedStaticMeshComponent") or {}
         local near=plants.world==world and plants.near or {}
         plants={world=world,all=list,cursor=1,age=0,near=near}
+        log("foliage candidates="..#list)
     end
     plants.age=plants.age+1
     if plants.age%10==1 or plants.cursor>1 then
         local last=math.min(#plants.all,plants.cursor+31)
         for i=plants.cursor,last do
             local ok,err=pcall(indexPlant,plants.all[i],world,lib,view)
+            if not ok and not plants.warned then
+                plants.warned=true log("foliage index skipped "..tostring(err))
+            end
         end
         plants.cursor=last>=#plants.all and 1 or last+1
     end
@@ -226,12 +249,16 @@ local function eligible(c,lib,view,plant,body)
     local asset=meshName:lower()
     if c:IsA("/Script/Foliage.GrassInstancedStaticMeshComponent") or asset:find("grass",1,true)
         or asset:find("turf",1,true) then return false,"grass" end
-    if not environment(c:GetOwner()) then return false,"protected owner" end
+    local id=c:GetAddress()
+    if not environment(view.owners[id] or c:GetOwner()) then return false,"protected owner" end
     local p,e=getBounds(lib,c)
     local span=math.max(e.X,e.Y)
     local info=meshName
+    if config.DebugLogging or view.marked then
+        info=meshName..(" %.0fx%.0fx%.0f"):format(2*e.X,2*e.Y,2*e.Z)
+    end
     if not plant and not c:IsA(foliageClass) then
-        local kind=floorTest.classify(meshName,view.feet,p.Z,e.Z,view.samples[c:GetAddress()])
+        local kind=floorTest.classify(meshName,view.feet,p.Z,e.Z,view.samples[id])
         if kind=="structure" then return false,"structure" end
         if kind then return false,"floor-protected "..kind.." "..info end
         if span>90 or e.Z>90 then return false,"structure" end
@@ -266,11 +293,22 @@ local function eligible(c,lib,view,plant,body)
 end
 
 local phase,meshClass,detailDelay=0,nil,0
-local function safeMargin(pawn,feet,z,slope,confirmed)
+local reportDelay=0
+local function safeMargin(pawn,feet,z,slope,confirmed,close)
     local ok,r=pcall(function() return pawn.CapsuleComponent:GetScaledCapsuleRadius() end)
     if not ok or type(r)~="number" or r<15 or r>100 then return config.HeroMarginCm end
     -- Project the capsule onto the camera axis; keep a small animation buffer.
-    return math.max(35,math.ceil(r+(confirmed and 2 or 6)+math.max(0,z-feet-r)*math.abs(slope)))
+    local tilt=math.max(0,z-feet-r)*math.abs(slope)
+    local normal=math.max(35,math.ceil(r+(confirmed and 2 or 6)+tilt))
+    -- Keep the torso clear even when the box extends past the visible wall.
+    -- Never trim more than six cm from the capsule radius.
+    if close and config.CloseMarginCm then
+        local blend=math.min(1,math.max(0,(math.abs(slope)-.25)/.35))
+        local tight=math.max(config.CloseMarginCm,r-6)+tilt
+        normal=math.max(normal,tight)
+        return math.ceil(tight+(normal-tight)*blend)
+    end
+    return normal
 end
 local turn=0
 -- Match compact upper pieces on the same actor even outside the camera rays.
@@ -278,7 +316,8 @@ local turn=0
 -- The array is local to M.scan, including on early returns and failures.
 local function components(owner,cache)
     local key=owner:GetAddress()
-    if cache[key] then return cache[key] end
+    if cache[key] then perf.count("partsHit") return cache[key] end
+    perf.parts=true perf.count("parts")
     local parts=owner:K2_GetComponentsByClass(meshClass)
     cache[key]=parts
     return parts
@@ -310,36 +349,92 @@ local function upperParts(lib,body,links,cache)
 end
 -- Trace ignores a whole actor after one hit. Also inspect its other meshes,
 -- including decorative components that have no query collision.
+-- Reuse only static sibling bounds. Test the current view every scan and
+-- let direct hits and the actual hide decision use fresh bounds as before.
+local function siblingInView(lib,view,c,id,key)
+    local old=staticParts[id]
+    local p,e,batch
+    local mesh
+    if not view.marked and c.Mobility==0 then mesh=c.StaticMesh end
+    if old and old.owner==key and epoch-old.at<9 and valid(mesh) and mesh:GetAddress()==old.mesh then
+        perf.count("staticReuse")
+        p,e,batch=old.p,old.e,old.batch
+    else
+        p,e=getBounds(lib,c)
+        batch=c:IsA("/Script/Engine.InstancedStaticMeshComponent") and c:GetInstanceCount()>1
+        staticParts[id]=nil
+        if valid(mesh) then
+            staticParts[id]={at=epoch,owner=key,mesh=mesh:GetAddress(),batch=batch,
+                p={X=p.X,Y=p.Y,Z=p.Z},e={X=e.X,Y=e.Y,Z=e.Z}}
+        end
+    end
+    return intersects(view.a,view.body,p,e,batch and 27 or 18)
+        or intersects(view.a,view.focus,p,e,batch and 42 or 32)
+end
+
+-- Recheck numeric bounds against the current view. Never retain UE objects.
+-- Any missing, moving or potentially visible part forces a fresh enumeration.
+local function outsideView(stamp,key,view,seen)
+    if stamp.skipped or epoch-stamp.at>3 then return false end
+    for i=1,stamp.n do
+        local id=stamp.ids[i]
+        if not seen[id] then
+            local old=staticParts[id]
+            if not old or old.owner~=key or epoch-old.at>=9
+                or intersects(view.a,view.body,old.p,old.e,old.batch and 27 or 18)
+                or intersects(view.a,view.focus,old.p,old.e,old.batch and 42 or 32) then
+                return false
+            end
+        end
+    end
+    return true
+end
 local function details(lib,view,seen,cache)
     if not valid(meshClass) then meshClass=StaticFindObject("/Script/Engine.StaticMeshComponent") end
     if not valid(meshClass) then return end
     local owners,extra={},{}
-    local budget,lookups=16,3
-    for _,hit in pairs(seen) do
+    local budget,lookups=view.limited and 6 or 16,view.limited and 1 or 3
+    for hitId,hit in pairs(seen) do
         if budget<=0 or lookups<=0 then break end
-        local owner=hit:GetOwner()
+        local owner=view.owners[hitId] or hit:GetOwner()
         local key=valid(owner) and owner:GetAddress()
+        if key then view.owners[hitId]=owner end
         if key and not owners[key] and not hit:IsA(foliageClass) and environment(owner) then
             owners[key]=true
-            -- Only cache numeric identities of lone meshes, never UE references.
-            local stamp=singleMesh[key]
-            if stamp and stamp.id==hit:GetAddress() and epoch-stamp.at<18 then
-                goto continue
+            -- Skip enumeration only while all known parts are already present.
+            local stamp=knownParts[key]
+            if not view.marked and stamp and epoch-stamp.at<stamp.ttl
+                and stamp[hitId] and stamp.n<=budget then
+                local all=true
+                for i=1,stamp.n do
+                    if not seen[stamp.ids[i]] then all=false break end
+                end
+                if all and not stamp.partial then
+                    perf.reused=(perf.reused or 0)+1
+                    goto continue
+                end
+                if (not stamp.partial or stamp.n==budget) and outsideView(stamp,key,view,seen) then
+                    stamp.skipped=true
+                    budget,lookups=budget-stamp.n,lookups-1
+                    perf.count("detailSaved")
+                    goto continue
+                end
             end
             lookups=lookups-1
             local parts=components(owner,cache)
-            if #parts==1 then singleMesh[key]={id=hit:GetAddress(),at=epoch} end
-            for i=1,math.min(#parts,budget) do
+            local n=#parts
+            local memo=n>0 and {ids={},at=epoch,n=math.min(n,budget),partial=n>budget,ttl=n==1 and 18 or 6}
+            knownParts[key]=nil
+            for i=1,math.min(n,budget) do
                 budget=budget-1
                 local c=parts[i]:get()
-                if valid(c) and not seen[c:GetAddress()] then
-                    local p,e=getBounds(lib,c)
-                    local batch=c:IsA("/Script/Engine.InstancedStaticMeshComponent") and c:GetInstanceCount()>1
-                    if intersects(view.a,view.body,p,e,batch and 27 or 18) or intersects(view.a,view.focus,p,e,batch and 42 or 32) then
-                        extra[c:GetAddress()]=c
-                    end
-                end
+                if valid(c) then
+                    local id=c:GetAddress()
+                    if memo then memo.ids[i],memo[id]=id,true end
+                    if not seen[id] and siblingInView(lib,view,c,id,key) then extra[id]=c end
+                else memo=nil end
             end
+            if memo then knownParts[key]=memo end
         end
         ::continue::
     end
@@ -369,40 +464,72 @@ local function surface(hit,start,finish,camera,axis)
 end
 
 local function cast(camera,contact,lib,pawn,start,finish,channel,seen,central,primary,radius,complex,far,bodyRay,shoulder)
-    local ignore,visited={},{}
+    local ignore,first={},nil
     -- Reserve a second layer only for hero-to-camera rays and the near
     -- sphere. Keep both layers for complex reverse hits too.
     local layers=((bodyRay and far) or radius==6) and 2 or 1
+    local slot,firstItem
+    if layers==2 then slot=radius and 1 or (complex and 4 or 2)+channel end
     for layer=1,layers do
         local hit={}
+        if perf.on and perf.traces then
+            perf.traces=perf.traces+1
+            if radius then perf.sweeps=perf.sweeps+1
+            elseif complex then perf.complex=perf.complex+1 end
+        end
+        local found
         if radius then
-            if not lib:SphereTraceSingle(pawn,start,finish,radius,channel,false,ignore,0,hit,true,black,black,0) then return end
-        elseif not lib:LineTraceSingle(pawn,start,finish,channel,complex==true,ignore,0,hit,true,black,black,0) then return end
-        local c=hit.Component and hit.Component:Get()
+            found=lib:SphereTraceSingle(pawn,start,finish,radius,channel,false,ignore,0,hit,true,black,black,0)
+        else found=lib:LineTraceSingle(pawn,start,finish,channel,complex==true,ignore,0,hit,true,black,black,0) end
+        if not found then
+            if slot then
+                emptyLayers[slot]=layer==2 and {id=first,item=firstItem,at=epoch} or nil
+                if layer==2 then perf.count("emptyLayer") end
+            end
+            return
+        end
+        if layer==2 then
+            contact.second=true
+            if next(emptyLayers) then emptyLayers={} end
+        end
+        local ref=hit.Component
+        local c=ref and ref:Get()
         if not valid(c) then return end
         local id=c:GetAddress()
-        if visited[id] then return end
-        visited[id]=true
+        if first==id then return end
+        first=id
+        local rawItem=(primary or shoulder or slot) and hit.Item
         if seen[id] or c:IsA("/Script/Engine.StaticMeshComponent") then
+            local item=type(rawItem)=="number" and rawItem>=0 and rawItem or nil
+            -- A focus ray that supplied unique coverage must run again.
+            if contact.focusActive then
+                if not central[id] or hit.bStartPenetrating or contact.item[id]~=item or c.Mobility~=0 then
+                    contact.focusUnique=true
+                else
+                    contact.focusHits[id]=item or -1
+                end
+            end
             if primary and not radius and contact.samples then
                 local ok,err=pcall(floorTest.sample,contact.samples,id,hit,start,finish,contact.feet)
+                if not ok and probe and probe.marked() then probe.error(err) end
             end
             if shoulder then
                 -- A shoulder alone must not promote a floor or a broad sweep.
                 local d,method=surface(hit,start,finish,camera,far.axis)
                 local prev=contact.side[id]
-                contact.side[id]={d=d,side=shoulder,origin=start,item=hit.Item,other=prev,
+                contact.side[id]={d=d,side=shoulder,origin=start,item=rawItem,other=prev,
                     method=method or (hit.bStartPenetrating and "overlap" or "missing-depth")}
             elseif far then
                 local d,method=surface(hit,start,finish,camera,far.axis)
+                if contact.focusActive and d and d>(far[id] or 0) then contact.focusUnique=true end
                 if d and d>(far[id] or 0) then far[id],far.method[id]=d,method end
                 if bodyRay and d and d>(contact.exit[id] or 0) then
                     contact.exit[id],contact.method[id]=d,method
                 end
             end
-            if primary and contact.item and type(hit.Item)=="number" and hit.Item>=0 then
+            if primary and contact.item and item then
                 local old=contact.item[id]
-                contact.item[id]=(old==nil or old==hit.Item) and hit.Item or -2
+                contact.item[id]=(old==nil or old==item) and item or -2
             end
             if bodyRay and not far then
                 contact.direct[id]=true
@@ -420,8 +547,28 @@ local function cast(camera,contact,lib,pawn,start,finish,channel,seen,central,pr
             if primary then central[id]=true end
         end
         if layer==layers then return end
-        local owner=c:GetOwner()
-        if not valid(owner) then return end
+        -- Never skip the first hit. Allow only one skipped empty layer
+        -- per lane, with a forced refresh on surveys, turns and F10.
+        local prior=emptyLayers[slot]
+        emptyLayers[slot]=nil
+        firstItem=rawItem
+        -- Complex channels alternate, so the same channel was last sampled
+        -- two scans ago. Motion, surveys and positive second hits force refresh.
+        if contact.steady and not contact.second and prior
+            and (prior.at==epoch-1 or (complex and prior.at==epoch-2)) and prior.id==id
+            and prior.item==firstItem and c.Mobility==0 then
+            if complex then perf.count("complexSaved") end
+            perf.count("layerSaved")
+            return
+        end
+        local owner=contact.owners[id]
+        if not owner then
+            owner=c:GetOwner()
+            if not valid(owner) then return end
+            contact.owners[id]=owner
+        else
+            perf.count("ownerReuse")
+        end
         ignore[#ignore+1]=owner
     end
 end
@@ -486,26 +633,30 @@ local function approaching(lib,c,view,future,pitch)
         (intersects(future.a,future.body,p,e,34) or intersects(future.a,future.focus,p,e,38))
 end
 
+local skipped,faults={},{}
 function M.scan(pc,pawn,lib,nativeLocked)
     local manager=pc.PlayerCameraManager
     if not valid(manager) then return false,"no camera manager" end
     local a,b=manager:GetCameraLocation(),pawn:K2_GetActorLocation()
     local rot=manager:GetCameraRotation()
     local last=previous
+    local marked=probe and probe.marked()
+    if marked then perf.count("marked") end
     local quiet=guard==0 and not next(hidden) and not next(pending)
     local angle,travel=quiet and .55 or .08,quiet and 2.5 or .5
-    if last and not near.pending and not nativeLocked and (guard==0 or guard==3)
+    if last and not near.pending and not nativeLocked and not marked and (guard==0 or guard==3)
         and math.abs(rot.Yaw-last.yaw)<angle and math.abs(rot.Pitch-last.pitch)<angle
         and math.abs(a.X-last.x)+math.abs(a.Y-last.y)+math.abs(a.Z-last.z)<travel
         and math.abs(b.X-last.bx)+math.abs(b.Y-last.by)+math.abs(b.Z-last.bz)<travel then
         still=still+1
         if still>=4 and still%2==0 then
+            perf.held=true
             return true
         end
     else
         still=0
     end
-    if epoch>=120 then singleMesh,epoch={},0 end
+    if epoch>=120 then knownParts,epoch,staticParts,emptyLayers,focusRepeat={},0,{},{},nil end
     epoch=epoch+1
     geometry.begin()
     -- Compare with the last actual scan. A hold never hides a sudden turn.
@@ -517,13 +668,17 @@ function M.scan(pc,pawn,lib,nativeLocked)
     end
     local rapid=move2>=32*32 or angleDelta>=6
     local slow=move2<6*6 and angleDelta<1.2
-    local force=nativeLocked or near.pending or not quiet or rapid
+    local force=marked or nativeLocked or near.pending or not quiet or rapid
     -- Periodic full coverage even at rest for moving doors, props and complex meshes.
     local survey=epoch%3==0
     bounds,ownerFlags={},{}
     local componentCache={}
     local seen,central,contact={},{},{}
-    contact.samples,contact.feet,contact.item={},floorTest.feet(pawn,b.Z),{}
+    contact.steady=slow and guard==3 and not (marked or nativeLocked or near.pending or survey)
+    if not slow or guard~=3 then
+        if next(emptyLayers) then emptyLayers={} end
+    end
+    contact.samples,contact.feet,contact.item,contact.owners={},floorTest.feet(pawn,b.Z),{},{}
     contact.direct,contact.exit,contact.method,contact.side={},{},{},{}
     local successful,lastError=0,nil
     local function trace(...)
@@ -544,10 +699,12 @@ function M.scan(pc,pawn,lib,nativeLocked)
         return {X=start.X+(target.X-start.X)*t,Y=start.Y+(target.Y-start.Y)*t,
             Z=start.Z+(target.Z-start.Z)*t}
     end
+    perf.stage("rays")
     if limit>20 then
         local tip={X=a.X+fx*10,Y=a.Y+fy*10,Z=a.Z}
         -- An optional near-plane sweep must not prevent complex traces.
         local ok,err=pcall(cast,a,contact,lib,pawn,a,tip,0,seen,central,true,6)
+        if not ok and probe and probe.marked() then probe.error(err) end
     end
     local upper=shorten(a,{X=b.X,Y=b.Y,Z=b.Z+35},0)
     local lower=shorten(a,{X=b.X,Y=b.Y,Z=b.Z+5},0)
@@ -573,52 +730,91 @@ function M.scan(pc,pawn,lib,nativeLocked)
             local target={X=a.X+fx*depth-fy*side,Y=a.Y+fy*depth+fx*side,Z=focusZ-38}
             target=shorten(start,target,42)
             -- Alternate direction independently for each side over four scans.
-            if (side==0 and turn%2==1) or (side~=0 and turn<=2) then
+            if marked or (side==0 and turn%2==1) or (side~=0 and turn<=2) then
                 trace(lib,pawn,start,target,0,seen,central,false,42)
             end
-            if (side==0 and turn%2==0) or (side~=0 and turn>2) then
+            if marked or (side==0 and turn%2==0) or (side~=0 and turn>2) then
                 trace(lib,pawn,target,start,1,seen,central,false,42)
             end
         end
     end
+    perf.stage("wide")
     sweep(0)
+    perf.stage("complex")
+    local reasons={}
     local channel=turn%2
     if config.ComplexFallback then
         trace(lib,pawn,upper,a,channel,seen,central,true,nil,true,far,true)
     end
     local expand=force or survey or not slow or next(seen)~=nil or lastError~=nil
+    local priorFocus=focusRepeat
+    focusRepeat=nil
     if expand then
+        perf.stage("rays")
         trace(lib,pawn,a,upper,0,seen,central,true,nil,false,nil,true)
         trace(lib,pawn,a,lower,1,seen,central,true,nil,false,nil,true)
-        local focus=shorten(a,{X=a.X+fx*depth,Y=a.Y+fy*depth,Z=focusZ},0)
-        trace(lib,pawn,a,focus,0,seen,central,true)
-        trace(lib,pawn,focus,a,1,seen,central,true,nil,false,far)
+        -- Reuse once only when body rays still cover every static focus hit.
+        local duplicate=contact.steady and priorFocus and not lastError
+        if duplicate then
+            for id,item in pairs(priorFocus) do
+                if not central[id] or (contact.item[id] or -1)~=item or seen[id].Mobility~=0 then
+                    duplicate=false
+                    break
+                end
+            end
+        end
+        if duplicate then
+            perf.count("focusSaved")
+        else
+            contact.focusActive,contact.focusHits=true,{}
+            local focus=shorten(a,{X=a.X+fx*depth,Y=a.Y+fy*depth,Z=focusZ},0)
+            trace(lib,pawn,a,focus,0,seen,central,true)
+            trace(lib,pawn,focus,a,1,seen,central,true,nil,false,far)
+            contact.focusActive=false
+            if next(contact.focusHits) and not contact.focusUnique and not lastError and not marked then
+                focusRepeat=contact.focusHits
+            end
+        end
+        perf.stage("wide")
         sweep(turn%2==1 and -108 or 108)
     end
     local complete=force or survey or next(seen)~=nil or lastError~=nil
-    local both=nativeLocked or near.pending or (guard>0 and guard<3)
+    local both=marked or nativeLocked or near.pending or (guard>0 and guard<3)
+    perf.light=config.ComplexFallback and not both
     if complete and config.ComplexFallback then
+        perf.stage("complex")
         trace(lib,pawn,a,upper,channel,seen,central,true,nil,true,nil,true)
         if both then
             trace(lib,pawn,a,upper,1-channel,seen,central,true,nil,true,nil,true)
             trace(lib,pawn,upper,a,1-channel,seen,central,true,nil,true,far,true)
         end
     end
+    perf.count(complete and "full" or expand and "medium" or "clear")
+    if not force and not survey and next(seen) then perf.count("escalate") end
+    if survey then perf.count("survey") end
+    if rapid then perf.count("rapid") end
     if successful==0 or (lastError and not next(seen)) then return false,lastError end
     local view={a=a,body={X=b.X,Y=b.Y,Z=b.Z+35},waist=b.Z,feet=contact.feet,samples=contact.samples,reach=math.max(200,depth),fx=fx,fy=fy,limit=limit,
         focus={X=a.X+fx*depth,Y=a.Y+fy*depth,Z=focusZ}}
     -- Predict after the normal owner search so speculative hits cannot
     -- pull already visible neighbours into the real view.
+    view.marked,view.owners=marked,contact.owners
+    perf.stage("details")
     if detailDelay>0 then detailDelay=detailDelay-1 end
     if phase==0 and next(seen) and detailDelay==0 then
         local ok,err=pcall(details,lib,view,seen,componentCache)
-        if not ok then detailDelay=60 end
+        if not ok then detailDelay=60 log("detail lookup unavailable: "..tostring(err)) end
     end
     phase=(phase+1)%3
+    perf.stage("predict")
     local early={}
-    local throttle=slow and complete and guard==3 and epoch%2==0
-    local good,future=pcall(forecast,manager,a,b,rot,throttle or (slow and not complete))
+    -- Always update motion history, even when prediction would barely move.
+    local throttle=not marked and slow
+    if throttle then perf.count("skipForecast") end
+    local good,future=pcall(forecast,manager,a,b,rot,throttle)
     if good and future then
+        future.marked,future.owners=marked,contact.owners
+        perf.count("forecast")
         local candidates={}
         local function ahead()
             local start=future.a
@@ -627,7 +823,21 @@ function M.scan(pc,pawn,lib,nativeLocked)
             cast(start,{},lib,pawn,start,future.focus,1,candidates,{},false,nil,config.ComplexFallback)
         end
         local ok,err=pcall(ahead)
-        if phase==0 and next(candidates) and detailDelay==0 then
+        if not ok and probe and probe.marked() then probe.error(err) end
+        -- Budget only speculative siblings. Never truncate the active view,
+        -- fast turns, or the two shoulder rays.
+        local limited=phase==0 and not rapid and not marked and perf.overBudget()
+        local covered=limited and guard==3 and next(candidates)~=nil
+        if covered then
+            for id in pairs(candidates) do
+                if not seen[id] then covered=false break end
+            end
+        end
+        if covered then
+            perf.count("forecastLimited")
+        elseif phase==0 and next(candidates) and detailDelay==0 then
+            future.limited=limited
+            if limited then perf.count("detailLimited") end
             local found=pcall(details,lib,future,candidates,componentCache)
             if not found then detailDelay=60 end
         end
@@ -639,14 +849,16 @@ function M.scan(pc,pawn,lib,nativeLocked)
                 seen[id]=c
             end
         end
-    end
+    elseif not good and probe and probe.marked() then probe.error(future) end
+    perf.stage("objects")
     if config.ScanFoliage then
         local checked,why=pcall(vegetation,pc,lib,view,seen)
-        if not checked then plants={delay=100} end
+        if not checked then plants={delay=100} log("foliage retry "..tostring(why)) end
     end
     local facade=config.ScanClimbers and climbers.update(pc,lib,view,seen,intersects) or {}
     local blocked,hitDepth,ground,source=false,nil,false,nil
-    local shoulderDepth,shoulderSource
+    local shoulderDepth,shoulderSource,sideReason
+
     local links={}
     local function inRange(c)
         local p,e=getBounds(lib,c)
@@ -669,6 +881,7 @@ function M.scan(pc,pawn,lib,nativeLocked)
             rec.lead=early[id] and 2 or nil
             rec.misses=0
         elseif not seen[id] and rec.prop and overlaps(lib,rec.component,a,b,fx,fy,depth,focusZ) then
+            if not rec.held then log("hold "..rec.name) rec.held=true end
             rec.misses=0
         else
             rec.misses=rec.misses+1
@@ -693,20 +906,28 @@ function M.scan(pc,pawn,lib,nativeLocked)
         if best>0 then return best,"bounds" end
     end
     local function consider(id,c,body)
+        perf.count("candidates")
         if not hidden[id] and not pending[id] and (not excluded[id] or excluded[id]~=c:GetFullName()) then
             local side=contact.side[id]
             if not early[id] and not inRange(c) then
-                return
+                if side then sideReason=side.side.."-outside-depth" end
+                reasons[id]="outside-depth" return
             end
             local ok,info,prop=eligible(c,lib,view,facade[id],body)
             while side and not body and info=="structure" do
                 if not side.d and not nativeLocked then
-                    side.d,side.method=geometry.depth(c,id,side.item,a,side.origin,axis,heroDepth)
+                    local d,method=geometry.depth(c,id,side.item,a,side.origin,axis,heroDepth,marked)
+                    if d then
+                        side.d,side.method=d,method
+                        perf.count("sideGeo")
+                    else side.method=method end
                 end
                 if side.d and side.d>0 and side.d<heroDepth then
                     if side.d>(shoulderDepth or 0) then
                         shoulderDepth,shoulderSource=side.d,side.side.."-"..side.method
                     end
+                else
+                    sideReason=side.side.."-"..(side.d and "outside-depth" or side.method)
                 end
                 side=side.other
             end
@@ -721,8 +942,11 @@ function M.scan(pc,pawn,lib,nativeLocked)
                         d=crossed and exit*(heroDepth+35*axis.Z) or heroDepth
                         method=crossed and "bounds" or "limit"
                         if not nativeLocked and contact.item[id]~=-2 then
-                            local refined,kind=geometry.depth(c,id,contact.item[id],a,view.body,axis,heroDepth)
-                            if refined then d,method=refined,kind end
+                            local refined,kind=geometry.depth(c,id,contact.item[id],a,view.body,axis,heroDepth,marked)
+                            if refined then
+                                d,method=refined,kind
+                                perf.count("centerGeo")
+                            end
                         end
                     end
                     if d>(hitDepth or 0) then hitDepth,source=d,method end
@@ -737,23 +961,33 @@ function M.scan(pc,pawn,lib,nativeLocked)
                     end
                 end
             end
+            if not ok then reasons[id]=info end
             if ok then
                 hidden[id]={component=c,name=c:GetFullName(),misses=0,lead=early[id] and 2 or nil,prop=prop,body=body,id=id}
                 local applied,err=pcall(hide,c)
                 if applied then
+                    log("hidden "..hidden[id].name.." "..info)
                     if not body and not early[id] and not facade[id] and not c:IsA(foliageClass) then
                         local found,why=pcall(upperParts,lib,hidden[id],links,componentCache)
+                        if not found then log("top lookup skipped "..tostring(why)) end
                     end
                 else
+                    reasons[id]="hide failed"
                     excluded[id]=hidden[id].name
+                    log("hide skipped "..excluded[id].." "..tostring(err))
                     restore(id)
                 end
+            elseif config.DebugLogging and (not skipped[id] or (central[id] and skipped[id]=="side")) then
+                log((central[id] and "skip central " or "skip ")..info.." "..c:GetFullName())
+                skipped[id]=central[id] and "central" or "side"
             end
         end
     end
     local function isolate(fn,id,item)
         local ok,err=pcall(fn,id,item)
         if ok then return end
+        if not faults[id] then log("component retry "..tostring(id).." "..tostring(err)) end
+        faults[id]=true
         if hidden[id] then restore(id) end
     end
     for id,rec in pairs(hidden) do isolate(maintain,id,rec) end
@@ -780,10 +1014,12 @@ function M.scan(pc,pawn,lib,nativeLocked)
     local rawDepth,rawSource=wallDepth,wallSource
     wallDepth,wallSource=nil,nil
     if wall then
+        perf.count("wall")
         wallDepth,wallSource=hitDepth,source
         if slow and rawDepth and rawDepth<heroDepth and rawDepth>hitDepth+15 then
             hitDepth,source=rawDepth,rawSource
-            still=0
+            still=0 -- confirm on the next scan even if the camera stops
+            perf.count("wallHold")
         end
     end
     if blocked then
@@ -794,21 +1030,50 @@ function M.scan(pc,pawn,lib,nativeLocked)
         guard=math.max(0,guard-1)
     end
     local margin=config.HeroMarginCm
-    if guard>0 and lastHit and lastHit+10>heroDepth-margin and lastSource
-        and lastSource~="limit" and not lastSource:find("^floor") then
+    if guard>0 and lastHit and lastHit+10>math.min(245,heroDepth-margin) and lastSource
+        and not lastSource:find("^floor") then
         local confirmed=lastSource:find('obb',1,true)~=nil
-        margin=safeMargin(pawn,contact.feet,b.Z,axis.Z,confirmed)
+        local close=lastHit+10>heroDepth-margin and (confirmed or lastSource:match("impact$")
+            or lastSource:match("distance$") or lastSource:match("time$"))
+        local projected=safeMargin(pawn,contact.feet,b.Z,axis.Z,confirmed,close)
+        margin=lastSource=="limit" and math.max(margin,projected) or projected
     end
+    if guard>0 and lastSource and not lastSource:find("^floor") then
+        margin=math.max(margin,config.CloseMarginCm)
+    end
+    local cap,capReason=near.limit(heroDepth,margin,lastSource)
+    perf.stage("near")
     local native=false
+    local status="clear"
     if nativeLocked then
         near.reset()
-        native=true
+        native,status=true,"native-locked"
     elseif guard>0 then
-        local accepted=near.update(pc,manager,a,axis,heroDepth,lastHit,margin)
+        if lastHit and lastHit>cap then perf.count("depthCap") end
+        local accepted,why,plane=near.update(pc,manager,a,axis,heroDepth,lastHit,marked,lastSource,margin)
+        if accepted and plane and plane>245 then perf.count("deepClip") end
+        if shoulderDepth and shoulderDepth>=math.floor(cap) then perf.count("sideCap") end
         native=not accepted
+        status=why
+        if ground then status=status.." alongside-ground" end
     else
         near.reset()
         native=near.pending==true
+        if ground then status="ground" end
+    end
+    perf.stage("tail")
+    reportDelay=math.max(0,reportDelay-1)
+    if perf.on and (marked or reportDelay==0) and (blocked or sideReason) then
+        local reason=native and "native" or (hitDepth and hitDepth>=math.floor(cap)
+            and capReason or "within-limit")
+        print(("[FCCSide] hero=%.1f hit=%.1f source=%s side=%.1f ray=%s rejected=%s margin=%.1f cap=%.1f reason=%s status=%s\n")
+            :format(heroDepth,hitDepth or -1,source or "-",shoulderDepth or -1,shoulderSource or "-",
+                sideReason or "-",margin,cap,reason,status))
+        reportDelay=16
+    end
+    if probe and probe.marked() then
+        local sampled,why=pcall(probe.step,seen,central,hidden,reasons,contact,depth,early,native,status)
+        if not sampled then probe.error(why) end
     end
     local ok,err=pcall(vignette,pc,manager,next(hidden)~=nil)
     if not ok then

@@ -3,6 +3,8 @@
 local M={}
 local state={}
 local function valid(o) return o and o:IsValid() end
+local debugLog=require("FCCConfig").DebugLogging
+local function log(s) if debugLog then print("[DWClimbers] "..s.."\n") end end
 local types={"ivy","vine","creeper","climber","climbingplant","wisteria","briar",
     "bramble","thorn","dogrose","shrub","bush","hedge","branch","leaves","leaf",
     "twigs","liana","grape","hopplant","wallplant","wallroot","hangingplant","fern"}
@@ -66,8 +68,10 @@ local function scan(pc,lib,view,seen,intersects,found)
             local c=state.list[state.index]
             state.index=state.index-1
             local ok,err=pcall(collect,c,lib)
+            if not ok and not state.warn then log("index skipped "..tostring(err)) state.warn=true end
         end
         if state.index==0 then
+            log(("checked=%d candidates=%d"):format(state.limit,state.count))
             state.list,state.old=nil,nil
             state.age=2
         end
@@ -106,7 +110,7 @@ function M.update(pc,lib,view,seen,intersects)
     local found={}
     if state.delay and state.delay>0 then state.delay=state.delay-1 return found end
     local ok,err=pcall(scan,pc,lib,view,seen,intersects,found)
-    if not ok then state={delay=100} end
+    if not ok then log("retry "..tostring(err)) state={delay=100} end
     return found
 end
 return M

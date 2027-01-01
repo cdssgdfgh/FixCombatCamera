@@ -1,9 +1,20 @@
-FixCombatCamera 0.7.3 Beta | The Blood of Dawnwalker | Windows PC
+FixCombatCamera 0.7.4 Trace Reuse Diagnostic | The Blood of Dawnwalker | Windows PC
 
 Keep the hero in view when a wall, beam or floor gets between the combat
 camera and the player. The mod uses the existing camera. It temporarily
 clips nearby geometry and hides some small props. It leaves Nanite enabled
 and does not replace materials. Wall and ceiling traversal are excluded.
+
+DIAGNOSTIC BUILD
+This GitHub build logs performance measurements to UE4SS.log by default.
+The Nexus Mods 0.7.4 Beta package omits the diagnostic code.
+F7 pauses or resumes the camera mod. F10 requests a visibility capture
+for the next 60 scans. Look for FCCVisibility in the log to confirm it.
+Compare FCCPerf entries for COMBAT and PAUSED. FCCStages reports time
+spent in each stage. FCCSpike reports the slowest update in each interval
+with updates over 5 ms. World delta samples cover only selected frames.
+To disable measurements and F10, set PerformanceLogging and MaterialProbe
+to false in FCCSettings.lua and restart the game.
 
 REQUIREMENT
 Install a working UE4SS setup for Dawnwalker first. Tested on the Steam
@@ -13,7 +24,7 @@ The test setup used engine override 5.5, HookEngineTick = 1 and
 bUseUObjectArrayCache = false. Keep your working game-specific setup.
 
 DOWNLOAD
-https://github.com/cdssgdfgh/FixCombatCamera/raw/main/FixCombatCamera-0.7.3-Beta.zip
+https://github.com/cdssgdfgh/FixCombatCamera/raw/main/FixCombatCamera-0.7.4-Diagnostic.zip
 
 MANUAL INSTALLATION
 1. Close the game. If upgrading, back up FCCSettings.lua and move any
